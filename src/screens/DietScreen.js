@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo } from 'react';
+import React, { useState, useCallback, useMemo, useEffect } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity,
   Modal, TextInput, KeyboardAvoidingView, Platform,
@@ -14,6 +14,8 @@ import CelebrationModal from '../components/CelebrationModal';
 import ProgressRing from '../components/ProgressRing';
 import { FoodAutocomplete } from '../components/AutocompleteInput';
 import { searchFoods } from '../constants/foods';
+import { searchFoodProducts, lookupBarcode, saveUserProduct } from '../utils/foodService';
+import BarcodeScanner from '../components/BarcodeScanner';
 
 const C = {
   primary: '#00C9A7',
@@ -37,7 +39,8 @@ const MEAL_META = {
   Snack:     { icon: 'cafe-outline', color: '#FF6B6B', bg: '#FFF0F0' },
 };
 
-const EMPTY_FORM = { name: '', type: 'Breakfast', calories: '', protein: '', carbs: '', fat: '' };
+const EMPTY_FORM = { name: '', type: 'Breakfast', calories: '', protein: '', carbs: '', fat: '', weight: '', per100: null, brand: '' };
+const EMPTY_MANUAL = { name: '', barcode: '', calories: '', protein: '', carbs: '', fat: '' };
 const DEFAULT_PROFILE = { targetCalories: 2000, targetProtein: 150, targetWater: 2000 };
 
 export default function DietScreen() {
@@ -49,19 +52,78 @@ export default function DietScreen() {
   const [streak, setStreak] = useState(0);
   const [xpInfo, setXpInfo] = useState({ xp: 0, level: 1, levelName: 'Rookie' });
   const [celebration, setCelebration] = useState(null);
+  const [apiResults, setApiResults] = useState([]);
+  const [foodLoading, setFoodLoading] = useState(false);
+  const [barcodeVisible, setBarcodeVisible] = useState(false);
+  const [scanLoading, setScanLoading] = useState(false);
+  const [modalView, setModalView] = useState('search'); // 'search' | 'not_found' | 'manual'
+  const [scannedBarcode, setScannedBarcode] = useState('');
+  const [manualForm, setManualForm] = useState(EMPTY_MANUAL);
   const todayKey = today();
 
-  const foodSuggestions = useMemo(() => searchFoods(form.name), [form.name]);
+  // Debounced search via foodService (cache + API + relevance scoring)
+  useEffect(() => {
+    if (form.name.length < 2) { setApiResults([]); setFoodLoading(false); return; }
+    setFoodLoading(true);
+    const timer = setTimeout(async () => {
+      const results = await searchFoodProducts(form.name);
+      setApiResults(results);
+      setFoodLoading(false);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [form.name]);
+
+  const foodSuggestions = useMemo(() => {
+    const local = searchFoods(form.name);
+    const localNames = new Set(local.map(f => f.name.toLowerCase()));
+    const extra = apiResults.filter(f => !localNames.has(f.name.toLowerCase()));
+    return [...local, ...extra].slice(0, 20);
+  }, [form.name, apiResults]);
 
   const applyFoodSuggestion = (food) => {
-    setForm(f => ({
-      ...f,
-      name: food.name,
-      calories: String(food.calories),
-      protein: String(food.protein),
-      carbs: String(food.carbs),
-      fat: String(food.fat),
-    }));
+    if (food.per100g) {
+      const p = food.per100g;
+      setForm(f => ({
+        ...f,
+        name: food.name,
+        brand: food.brand || '',
+        per100: p,
+        weight: '100',
+        calories: String(Math.round(p.calories)),
+        protein: String(Math.round(p.protein * 10) / 10),
+        carbs: String(Math.round(p.carbs * 10) / 10),
+        fat: String(Math.round(p.fat * 10) / 10),
+      }));
+    } else {
+      setForm(f => ({
+        ...f,
+        name: food.name,
+        brand: '',
+        per100: null,
+        weight: '',
+        calories: String(food.calories),
+        protein: String(food.protein),
+        carbs: String(food.carbs),
+        fat: String(food.fat),
+      }));
+    }
+  };
+
+  const handleWeightChange = (v) => {
+    const w = parseFloat(v) || 0;
+    const per = form.per100;
+    if (per && w > 0) {
+      setForm(f => ({
+        ...f,
+        weight: v,
+        calories: String(Math.round(per.calories * w / 100)),
+        protein: String(Math.round(per.protein * w / 100 * 10) / 10),
+        carbs: String(Math.round(per.carbs * w / 100 * 10) / 10),
+        fat: String(Math.round(per.fat * w / 100 * 10) / 10),
+      }));
+    } else {
+      setForm(f => ({ ...f, weight: v, calories: '', protein: '', carbs: '', fat: '' }));
+    }
   };
 
   useFocusEffect(
@@ -84,14 +146,78 @@ export default function DietScreen() {
     }, [])
   );
 
+  const openScanner = () => {
+    // Must close the sheet modal first — iOS can't stack two Modals
+    setModalVisible(false);
+    setTimeout(() => setBarcodeVisible(true), 350);
+  };
+
+  const handleBarcodeScanned = async (barcode) => {
+    setBarcodeVisible(false);
+    setScanLoading(true);
+    setScannedBarcode(barcode);
+    const product = await lookupBarcode(barcode);
+    setScanLoading(false);
+    // Reopen the sheet, then apply result
+    setModalVisible(true);
+    if (product) {
+      applyFoodSuggestion(product);
+      setModalView('search');
+    } else {
+      setManualForm({ ...EMPTY_MANUAL, barcode });
+      setModalView('not_found');
+    }
+  };
+
+  const handleScannerClose = () => {
+    setBarcodeVisible(false);
+    setModalVisible(true);
+  };
+
+  const handleSaveManual = async () => {
+    if (!manualForm.name.trim() || !manualForm.calories) return;
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    const saved = await saveUserProduct({
+      name: manualForm.name.trim(),
+      barcode: manualForm.barcode.trim(),
+      calories: parseFloat(manualForm.calories) || 0,
+      protein: parseFloat(manualForm.protein) || 0,
+      carbs: parseFloat(manualForm.carbs) || 0,
+      fat: parseFloat(manualForm.fat) || 0,
+      brand: '',
+      serving: '100g',
+    });
+    applyFoodSuggestion(saved);
+    setModalView('search');
+    setManualForm(EMPTY_MANUAL);
+  };
+
   const persist = async (updated) => {
     const all = await loadData('diet') || {};
     all[todayKey] = updated;
     await saveData('diet', all);
   };
 
+  const addWater = async (ml) => {
+    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const newWater = water + ml;
+    const target = profile.targetWater || 2000;
+    setWater(newWater);
+    const allWater = await loadData('water') || {};
+    allWater[todayKey] = newWater;
+    await saveData('water', allWater);
+    if (water < target && newWater >= target) {
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      const r = await awardXP(15);
+      setXpInfo(getXPProgress(r.xp));
+      setCelebration({ icon: 'water', iconColor: C.blue, title: 'Water Goal Hit!', subtitle: `${newWater}ml today`, xp: 15 });
+    }
+  };
+
   const openModal = (type) => {
     setForm({ ...EMPTY_FORM, type });
+    setModalView('search');
+    setManualForm(EMPTY_MANUAL);
     setModalVisible(true);
   };
 
@@ -226,7 +352,7 @@ export default function DietScreen() {
           </View>
         </View>
 
-        {/* Water mini-tracker */}
+        {/* Water tracker */}
         <View style={s.waterCard}>
           <View style={s.waterRow}>
             <Ionicons name="water" size={18} color={C.blue} />
@@ -235,6 +361,14 @@ export default function DietScreen() {
           </View>
           <View style={s.progressBg}>
             <View style={[s.progressFill, { width: `${waterProgress * 100}%`, backgroundColor: C.blue }]} />
+          </View>
+          <View style={s.waterBtns}>
+            {[150, 250, 500, 750].map(ml => (
+              <TouchableOpacity key={ml} style={s.waterBtn} onPress={() => addWater(ml)} activeOpacity={0.7}>
+                <Ionicons name="add" size={13} color={C.blue} />
+                <Text style={s.waterBtnTxt}>{ml}ml</Text>
+              </TouchableOpacity>
+            ))}
           </View>
         </View>
 
@@ -292,6 +426,13 @@ export default function DietScreen() {
         <View style={{ height: 40 }} />
       </ScrollView>
 
+      {/* Barcode Scanner */}
+      <BarcodeScanner
+        visible={barcodeVisible}
+        onScanned={handleBarcodeScanned}
+        onClose={handleScannerClose}
+      />
+
       {/* Add Meal Modal */}
       <Modal visible={modalVisible} transparent animationType="slide">
         <KeyboardAvoidingView
@@ -300,82 +441,181 @@ export default function DietScreen() {
         >
           <View style={s.sheet}>
             <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled" bounces={false}>
-              <Text style={s.sheetTitle}>Add Meal</Text>
 
-              <FoodAutocomplete
-                value={form.name}
-                onChangeText={v => setForm({ ...form, name: v })}
-                onSelect={applyFoodSuggestion}
-                suggestions={foodSuggestions}
-              />
-
-              {form.calories !== '' && (
-                <View style={s.autofillHint}>
-                  <Ionicons name="checkmark-circle" size={14} color={C.primary} />
-                  <Text style={s.autofillTxt}>Macros auto-filled · edit below if needed</Text>
-                </View>
-              )}
-
-              <View style={s.typeRow}>
-                {MEAL_TYPES.map(t => (
-                  <TouchableOpacity
-                    key={t}
-                    style={[s.typeBtn, form.type === t && { backgroundColor: MEAL_META[t].color, borderColor: MEAL_META[t].color }]}
-                    onPress={() => setForm({ ...form, type: t })}
-                  >
-                    <Ionicons name={MEAL_META[t].icon} size={13} color={form.type === t ? '#fff' : C.sub} />
-                    <Text style={[s.typeTxt, form.type === t && s.typeTxtActive]}>{t}</Text>
+              {/* ── NOT FOUND view ── */}
+              {modalView === 'not_found' ? (
+                <>
+                  <View style={s.notFoundBox}>
+                    <Ionicons name="search-outline" size={32} color={C.sub} />
+                    <Text style={s.notFoundTitle}>Product not found</Text>
+                    <Text style={s.notFoundSub}>Barcode: {scannedBarcode}</Text>
+                  </View>
+                  <TouchableOpacity style={s.manualEntryBtn} onPress={() => setModalView('manual')}>
+                    <Ionicons name="create-outline" size={18} color={C.primary} />
+                    <Text style={s.manualEntryTxt}>Add manually</Text>
                   </TouchableOpacity>
-                ))}
-              </View>
+                  <TouchableOpacity style={s.cancelBtn} onPress={() => setModalView('search')}>
+                    <Text style={s.cancelTxt}>Back to search</Text>
+                  </TouchableOpacity>
+                </>
 
-              <TextInput
-                style={s.input}
-                placeholder="Calories (kcal)"
-                placeholderTextColor={C.sub}
-                keyboardType="numeric"
-                value={form.calories}
-                onChangeText={v => setForm({ ...form, calories: v })}
-              />
+              /* ── MANUAL ENTRY view ── */
+              ) : modalView === 'manual' ? (
+                <>
+                  <Text style={s.sheetTitle}>Add product manually</Text>
+                  <Text style={s.manualNote}>Enter the nutrition values per 100g from the product label.</Text>
+                  <TextInput style={s.input} placeholder="Product name *" placeholderTextColor={C.sub}
+                    value={manualForm.name} onChangeText={v => setManualForm(f => ({ ...f, name: v }))} />
+                  <TextInput style={s.input} placeholder="Barcode (optional)" placeholderTextColor={C.sub}
+                    keyboardType="number-pad" value={manualForm.barcode}
+                    onChangeText={v => setManualForm(f => ({ ...f, barcode: v }))} />
+                  <TextInput style={s.input} placeholder="Calories per 100g *" placeholderTextColor={C.sub}
+                    keyboardType="decimal-pad" value={manualForm.calories}
+                    onChangeText={v => setManualForm(f => ({ ...f, calories: v }))} />
+                  <View style={s.row}>
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Protein g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={manualForm.protein}
+                      onChangeText={v => setManualForm(f => ({ ...f, protein: v }))} />
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Carbs g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={manualForm.carbs}
+                      onChangeText={v => setManualForm(f => ({ ...f, carbs: v }))} />
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Fat g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={manualForm.fat}
+                      onChangeText={v => setManualForm(f => ({ ...f, fat: v }))} />
+                  </View>
+                  <View style={s.btnRow}>
+                    <TouchableOpacity style={s.cancelBtn} onPress={() => setModalView('not_found')}>
+                      <Text style={s.cancelTxt}>Back</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={[s.saveBtn, (!manualForm.name || !manualForm.calories) && { opacity: 0.4 }]}
+                      onPress={handleSaveManual} disabled={!manualForm.name || !manualForm.calories}>
+                      <Text style={s.saveTxt}>Save & use</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
 
-              <View style={s.row}>
-                <TextInput
-                  style={[s.input, s.inputThird]}
-                  placeholder="Protein g"
-                  placeholderTextColor={C.sub}
-                  keyboardType="decimal-pad"
-                  value={form.protein}
-                  onChangeText={v => setForm({ ...form, protein: v })}
-                />
-                <TextInput
-                  style={[s.input, s.inputThird]}
-                  placeholder="Carbs g"
-                  placeholderTextColor={C.sub}
-                  keyboardType="decimal-pad"
-                  value={form.carbs}
-                  onChangeText={v => setForm({ ...form, carbs: v })}
-                />
-                <TextInput
-                  style={[s.input, s.inputThird]}
-                  placeholder="Fat g"
-                  placeholderTextColor={C.sub}
-                  keyboardType="decimal-pad"
-                  value={form.fat}
-                  onChangeText={v => setForm({ ...form, fat: v })}
-                />
-              </View>
+              /* ── PRODUCT SELECTED — weight entry ── */
+              ) : form.per100 ? (
+                <>
+                  <Text style={s.sheetTitle}>Add Meal</Text>
+                  <View style={s.selectedProduct}>
+                    <View style={s.selectedProductIcon}>
+                      <Ionicons name="storefront" size={16} color={C.primary} />
+                    </View>
+                    <View style={s.selectedProductInfo}>
+                      <Text style={s.selectedProductName} numberOfLines={2}>{form.name}</Text>
+                      {!!form.brand && <Text style={s.selectedProductBrand}>{form.brand}</Text>}
+                    </View>
+                    <TouchableOpacity onPress={() => setForm({ ...EMPTY_FORM, type: form.type })} hitSlop={8}>
+                      <Ionicons name="close-circle" size={22} color={C.sub} />
+                    </TouchableOpacity>
+                  </View>
+                  <View style={s.weightRow}>
+                    <TextInput
+                      style={[s.input, { flex: 1, marginBottom: 0 }]}
+                      placeholder="Amount in grams (e.g. 150)"
+                      placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad"
+                      value={form.weight}
+                      onChangeText={handleWeightChange}
+                      autoFocus
+                    />
+                    <View style={s.weightUnitBox}><Text style={s.weightUnit}>g</Text></View>
+                  </View>
+                  {parseFloat(form.weight) > 0 && (
+                    <View style={s.macroPreview}>
+                      <MacroChip label="Calories" value={form.calories} unit="kcal" color={C.primary} />
+                      <MacroChip label="Protein" value={form.protein} unit="g" color={C.protein} />
+                      <MacroChip label="Carbs" value={form.carbs} unit="g" color={C.carbs} />
+                      <MacroChip label="Fat" value={form.fat} unit="g" color={C.fat} />
+                    </View>
+                  )}
+                  <View style={[s.typeRow, { marginTop: 12 }]}>
+                    {MEAL_TYPES.map(t => (
+                      <TouchableOpacity key={t}
+                        style={[s.typeBtn, form.type === t && { backgroundColor: MEAL_META[t].color, borderColor: MEAL_META[t].color }]}
+                        onPress={() => setForm({ ...form, type: t })}>
+                        <Ionicons name={MEAL_META[t].icon} size={13} color={form.type === t ? '#fff' : C.sub} />
+                        <Text style={[s.typeTxt, form.type === t && s.typeTxtActive]}>{t}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <View style={s.btnRow}>
+                    <TouchableOpacity style={s.cancelBtn} onPress={() => { setModalVisible(false); setForm(EMPTY_FORM); }}>
+                      <Text style={s.cancelTxt}>Cancel</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={s.saveBtn} onPress={addMeal}>
+                      <Text style={s.saveTxt}>Add</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
 
-              <View style={s.btnRow}>
-                <TouchableOpacity
-                  style={s.cancelBtn}
-                  onPress={() => { setModalVisible(false); setForm(EMPTY_FORM); }}
-                >
-                  <Text style={s.cancelTxt}>Cancel</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={s.saveBtn} onPress={addMeal}>
-                  <Text style={s.saveTxt}>Add</Text>
-                </TouchableOpacity>
-              </View>
+              /* ── SEARCH view (default) ── */
+              ) : (
+                <>
+                  <View style={s.sheetTitleRow}>
+                    <Text style={s.sheetTitle}>Add Meal</Text>
+                    <TouchableOpacity
+                      style={s.scanBtn}
+                      onPress={openScanner}
+                    >
+                      <Ionicons name="barcode-outline" size={20} color={C.primary} />
+                      <Text style={s.scanBtnTxt}>Scan</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <FoodAutocomplete
+                    value={form.name}
+                    onChangeText={v => setForm({ ...form, name: v })}
+                    onSelect={applyFoodSuggestion}
+                    suggestions={foodSuggestions}
+                    isLoading={foodLoading || scanLoading}
+                  />
+
+                  {form.calories !== '' && (
+                    <View style={s.autofillHint}>
+                      <Ionicons name="checkmark-circle" size={14} color={C.primary} />
+                      <Text style={s.autofillTxt}>Macros auto-filled · edit below if needed</Text>
+                    </View>
+                  )}
+
+                  <TextInput style={s.input} placeholder="Calories (kcal)" placeholderTextColor={C.sub}
+                    keyboardType="numeric" value={form.calories}
+                    onChangeText={v => setForm({ ...form, calories: v })} />
+                  <View style={s.row}>
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Protein g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={form.protein}
+                      onChangeText={v => setForm({ ...form, protein: v })} />
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Carbs g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={form.carbs}
+                      onChangeText={v => setForm({ ...form, carbs: v })} />
+                    <TextInput style={[s.input, s.inputThird]} placeholder="Fat g" placeholderTextColor={C.sub}
+                      keyboardType="decimal-pad" value={form.fat}
+                      onChangeText={v => setForm({ ...form, fat: v })} />
+                  </View>
+
+                  <View style={[s.typeRow, { marginTop: 4 }]}>
+                    {MEAL_TYPES.map(t => (
+                      <TouchableOpacity key={t}
+                        style={[s.typeBtn, form.type === t && { backgroundColor: MEAL_META[t].color, borderColor: MEAL_META[t].color }]}
+                        onPress={() => setForm({ ...form, type: t })}>
+                        <Ionicons name={MEAL_META[t].icon} size={13} color={form.type === t ? '#fff' : C.sub} />
+                        <Text style={[s.typeTxt, form.type === t && s.typeTxtActive]}>{t}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  <View style={s.btnRow}>
+                    <TouchableOpacity style={s.cancelBtn}
+                      onPress={() => { setModalVisible(false); setForm(EMPTY_FORM); setModalView('search'); }}>
+                      <Text style={s.cancelTxt}>Cancel</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={s.saveBtn} onPress={addMeal}>
+                      <Text style={s.saveTxt}>Add</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
             </ScrollView>
           </View>
         </KeyboardAvoidingView>
@@ -391,6 +631,15 @@ export default function DietScreen() {
         onHide={() => setCelebration(null)}
       />
     </SafeAreaView>
+  );
+}
+
+function MacroChip({ label, value, unit, color }) {
+  return (
+    <View style={s.macroChip}>
+      <Text style={[s.macroChipVal, { color }]}>{value || '0'}<Text style={s.macroChipUnit}>{unit}</Text></Text>
+      <Text style={s.macroChipLabel}>{label}</Text>
+    </View>
   );
 }
 
@@ -472,6 +721,13 @@ const s = StyleSheet.create({
   waterVal: { fontSize: 13, color: C.sub },
   progressBg: { height: 6, backgroundColor: '#F0F0F0', borderRadius: 3 },
   progressFill: { height: 6, borderRadius: 3 },
+  waterBtns: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  waterBtn: {
+    flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 3,
+    backgroundColor: '#EBF5FF', borderRadius: 10, paddingVertical: 8,
+    borderWidth: 1, borderColor: '#C8E0FF',
+  },
+  waterBtnTxt: { fontSize: 13, fontWeight: '600', color: C.blue },
 
   // Meal sections
   mealSection: {
@@ -511,6 +767,60 @@ const s = StyleSheet.create({
     padding: 24, paddingBottom: 40, maxHeight: '90%',
   },
   sheetTitle: { fontSize: 20, fontWeight: '700', color: C.text, marginBottom: 16 },
+  // Selected branded product card
+  selectedProduct: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: '#E6FFF9', borderRadius: 12, padding: 12, marginBottom: 14,
+  },
+  selectedProductIcon: {
+    width: 34, height: 34, borderRadius: 9,
+    backgroundColor: '#B8F0E6', alignItems: 'center', justifyContent: 'center',
+  },
+  selectedProductInfo: { flex: 1 },
+  selectedProductName: { fontSize: 15, fontWeight: '700', color: C.text },
+  selectedProductBrand: { fontSize: 12, color: C.primary, fontWeight: '600', marginTop: 2 },
+
+  // Weight input row
+  weightRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 },
+  weightUnitBox: {
+    backgroundColor: '#F0F0F5', borderRadius: 12, paddingHorizontal: 16, paddingVertical: 16,
+    borderWidth: 1, borderColor: C.border,
+  },
+  weightUnit: { fontSize: 16, fontWeight: '700', color: C.sub },
+
+  // Macro chips (shown after weight entry for branded products)
+  macroPreview: { flexDirection: 'row', gap: 8, marginBottom: 14 },
+  macroChip: {
+    flex: 1, backgroundColor: '#F8F9FF', borderRadius: 10, paddingVertical: 10,
+    alignItems: 'center', borderWidth: 1, borderColor: C.border,
+  },
+  macroChipVal: { fontSize: 14, fontWeight: '800' },
+  macroChipUnit: { fontSize: 10, fontWeight: '600' },
+  macroChipLabel: { fontSize: 10, color: C.sub, marginTop: 2 },
+
+  // Sheet title row with scan button
+  sheetTitleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 },
+  scanBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: '#E6FFF9', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 9,
+  },
+  scanBtnTxt: { fontSize: 14, fontWeight: '700', color: C.primary },
+
+  // Not found
+  notFoundBox: {
+    alignItems: 'center', gap: 8, paddingVertical: 28,
+    backgroundColor: '#F8F9FF', borderRadius: 14, marginBottom: 14,
+  },
+  notFoundTitle: { fontSize: 18, fontWeight: '700', color: C.text },
+  notFoundSub: { fontSize: 13, color: C.sub },
+  manualEntryBtn: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
+    borderWidth: 1.5, borderColor: C.primary, borderRadius: 12,
+    paddingVertical: 14, marginBottom: 10,
+  },
+  manualEntryTxt: { fontSize: 15, fontWeight: '700', color: C.primary },
+  manualNote: { fontSize: 13, color: C.sub, marginBottom: 14, lineHeight: 18 },
+
   autofillHint: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
     backgroundColor: '#E6FFF9', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7,

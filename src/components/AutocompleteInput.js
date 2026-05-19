@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView,
+  View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView, ActivityIndicator,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -68,9 +68,9 @@ export function ExerciseAutocomplete({ value, onChangeText, onSelect, suggestion
 // ─── Food Autocomplete ────────────────────────────────────────────────────────
 // suggestions: Array<{ name, calories, protein, carbs, fat, serving }>
 // onSelect: (food) => void
-export function FoodAutocomplete({ value, onChangeText, onSelect, suggestions, placeholder, style }) {
+export function FoodAutocomplete({ value, onChangeText, onSelect, suggestions, isLoading, placeholder, style }) {
   const [focused, setFocused] = useState(false);
-  const show = focused && suggestions.length > 0;
+  const show = focused && (suggestions.length > 0 || isLoading);
 
   return (
     <View style={s.wrapper}>
@@ -80,42 +80,54 @@ export function FoodAutocomplete({ value, onChangeText, onSelect, suggestions, p
           style={s.input}
           value={value}
           onChangeText={onChangeText}
-          placeholder={placeholder || 'Food name (e.g. Oatmeal, Chicken Breast)'}
+          placeholder={placeholder || 'Search food or brand (e.g. Oatmeal, Whey)'}
           placeholderTextColor={C.sub}
           onFocus={() => setFocused(true)}
           onBlur={() => setTimeout(() => setFocused(false), 150)}
           returnKeyType="next"
           autoCapitalize="words"
         />
-        {value.length > 0 && (
-          <TouchableOpacity onPress={() => { onChangeText(''); }} hitSlop={8}>
-            <Ionicons name="close-circle" size={18} color={C.sub} />
-          </TouchableOpacity>
-        )}
+        {isLoading
+          ? <ActivityIndicator size="small" color={C.teal} style={{ marginLeft: 4 }} />
+          : value.length > 0 && (
+            <TouchableOpacity onPress={() => { onChangeText(''); }} hitSlop={8}>
+              <Ionicons name="close-circle" size={18} color={C.sub} />
+            </TouchableOpacity>
+          )
+        }
       </View>
 
       {show && (
         <View style={s.list}>
-          {suggestions.map((food, i) => (
-            <TouchableOpacity
-              key={i}
-              style={[s.item, i < suggestions.length - 1 && s.itemBorder]}
-              onPress={() => { onSelect(food); setFocused(false); }}
-              activeOpacity={0.7}
-            >
-              <View style={s.foodIconBox}>
-                <Ionicons name="nutrition" size={14} color={C.teal} />
-              </View>
-              <View style={s.foodInfo}>
-                <Text style={s.itemText} numberOfLines={1}>{food.name}</Text>
-                <Text style={s.foodMeta}>{food.serving} · {food.calories} kcal · {food.protein}g protein</Text>
-              </View>
-              <View style={s.calBadge}>
-                <Text style={s.calBadgeTxt}>{food.calories}</Text>
-                <Text style={s.calBadgeLbl}>kcal</Text>
-              </View>
-            </TouchableOpacity>
-          ))}
+          {isLoading && suggestions.length === 0 ? (
+            <View style={s.loadingRow}>
+              <ActivityIndicator size="small" color={C.teal} />
+              <Text style={s.loadingTxt}>Searching products...</Text>
+            </View>
+          ) : (
+            suggestions.map((food, i) => (
+              <TouchableOpacity
+                key={i}
+                style={[s.item, i < suggestions.length - 1 && s.itemBorder]}
+                onPress={() => { onSelect(food); setFocused(false); }}
+                activeOpacity={0.7}
+              >
+                <View style={s.foodIconBox}>
+                  <Ionicons name={food.brand ? 'storefront-outline' : 'nutrition'} size={14} color={C.teal} />
+                </View>
+                <View style={s.foodInfo}>
+                  <Text style={s.itemText} numberOfLines={1}>{food.name}</Text>
+                  <Text style={s.foodMeta} numberOfLines={1}>
+                    {food.brand ? food.brand + ' · ' : ''}{food.serving} · {food.calories} kcal · {food.protein}g protein
+                  </Text>
+                </View>
+                <View style={s.calBadge}>
+                  <Text style={s.calBadgeTxt}>{food.calories}</Text>
+                  <Text style={s.calBadgeLbl}>kcal</Text>
+                </View>
+              </TouchableOpacity>
+            ))
+          )}
         </View>
       )}
     </View>
@@ -201,4 +213,10 @@ const s = StyleSheet.create({
   calBadge: { alignItems: 'center' },
   calBadgeTxt: { fontSize: 14, fontWeight: '700', color: '#FF9500' },
   calBadgeLbl: { fontSize: 10, color: C.sub },
+
+  loadingRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    paddingHorizontal: 14, paddingVertical: 14,
+  },
+  loadingTxt: { fontSize: 14, color: C.sub },
 });
